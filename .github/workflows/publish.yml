@@ -1,5 +1,6 @@
 name: publish
 run-name: pub ${{ github.event.client_payload.req_id || github.event.inputs.req_id || 'manual' }}
+
 on:
   repository_dispatch:
     types: [publish]
@@ -7,40 +8,97 @@ on:
     inputs:
       url:
         required: true
+        type: string
       chat_id:
         required: false
+        type: string
       caption:
         required: false
+        type: string
       max_mb:
         required: false
+        type: string
         default: '10'
       req_id:
         required: false
-concurrency: publish-${{ github.event.client_payload.req_id || github.event.inputs.req_id || 'manual' }}
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.event.client_payload.req_id || github.event.inputs.req_id || 'manual' }}
+  cancel-in-progress: false
+
+# كل القيم الجاية من الطلب بتوصل كـ environment variables — مش بتتحقن جوه نص الـ shell.
+# التحقين المباشر (${{ }}) جوه run: بيسمح لأي " أو $() في اللينك أو الكابشن تنفّذ كود على السيرفر.
+env:
+  TG_CHAT_ID: ${{ github.event.client_payload.chat_id || github.event.inputs.chat_id || secrets.TG_CHAT_ID }}
+  TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+  REQ_ID: ${{ github.event.client_payload.req_id || github.event.inputs.req_id || '' }}
+  PUB_URL: ${{ github.event.client_payload.url || github.event.inputs.url }}
+  PUB_CAPTION: ${{ github.event.client_payload.caption || github.event.inputs.caption }}
+  PROBE: ${{ github.event.client_payload.probe || '0' }}
+  # v9.8.43: رابط mp4 المباشر اللي الموبايل حلّله (twimg) — السيرفر ينزّل منه من غير أي API
+  MEDIA_URL: ${{ github.event.client_payload.media_url || '' }}
+  MAX_HEIGHT: '480'
+  TARGET_MB: ${{ github.event.client_payload.max_mb || github.event.inputs.max_mb || '10' }}
+
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # أطول من مهلة متابعة البوت (20 دقيقة) عشان البوت يشوف نهاية الـrun،
+    # مش يوصل هو الأول ويقول "المتابعة وقفت" على شغل لسه مكمّل.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+
       - name: أدوات
         run: |
-          sudo apt-get update -qq
+          set -euo pipefail
+          sudo apt-get update -qq || { sleep 10; sudo apt-get update -qq; }
           sudo apt-get install -y -qq ffmpeg
-          pip install -q -U yt-dlp
+          python3 -m pip install -q -U yt-dlp
+          echo "ffmpeg: $(ffmpeg -version | head -1)"
+          echo "yt-dlp: $(yt-dlp --version)"
+
       - name: نشر على تليجرام
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ github.event.client_payload.chat_id || secrets.TG_CHAT_ID }}
-          TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
-          MAX_HEIGHT: '480'
-          TARGET_MB: ${{ github.event.client_payload.max_mb || github.event.inputs.max_mb || '10' }}
-          REQ_ID: ${{ github.event.client_payload.req_id || github.event.inputs.req_id }}
         run: |
-          URL="${{ github.event.client_payload.url || github.event.inputs.url }}"
-          CAP="${{ github.event.client_payload.caption || github.event.inputs.caption }}"
-          if [ -z "$URL" ]; then echo "مفيش رابط"; exit 2; fi
-          python3 server/publish.py "$URL" "$CAP"
+          set -uo pipefail
+          if [ "${PROBE}" = "1" ]; then
+            python3 server/publish.py --probe
+            exit $?
+          fi
+          if [ -z "${PUB_URL:-}" ]; then
+            echo "مفيش رابط في الطلب"
+            exit 2
+          fi
+          python3 server/publish.py "${PUB_URL}" "${PUB_CAPTION:-}"
+
+      # لو أي خطوة فوق فشلت أو اتقتلت، لازم المستخدم يسمع حاجة.
+      # من غير الخطوة دي: فشل "تسطيب الأدوات" أو مهلة الـjob بيخلّي الشات ساكت تمامًا.
+      - name: إبلاغ بالفشل
+        if: failure()
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+        run: |
+          set -uo pipefail
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "مفيش توكن أو شات — مش قادر أبلّغ"
+            exit 0
+          fi
+          # publish.py لو قدر يبلّغ بنفسه بيحط العلامة دي — مش عايزين رسالتين فشل
+          if [ -f "${RUNNER_TEMP}/tg_notified" ]; then
+            echo "اتبلّغ خلاص من publish.py"
+            exit 0
+          fi
+          TEXT="❌ النشر من السيرفر فشل قبل ما يوصل الفيديو"
+          if [ -n "${REQ_ID:-}" ]; then TEXT="${TEXT} (${REQ_ID})"; fi
+          TEXT="${TEXT} — التفاصيل في صفحة الـrun."
+          curl -sS -m 25 -o /dev/null -w "notify:%{http_code}\n" \
+            --data-urlencode "chat_id=${TG_CHAT_ID}" \
+            --data-urlencode "text=${TEXT}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" || true
