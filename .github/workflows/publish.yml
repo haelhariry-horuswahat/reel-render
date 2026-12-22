@@ -67,15 +67,23 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
         run: |
           set -uo pipefail
+          # v9.8.51: شكل الحمولة (أسماء + قيم مختصرة، مفيش توكن) — الفشل بقى يشرح نفسه في اللوج
+          echo "payload: url=${PUB_URL:0:70} caption_len=${#PUB_CAPTION} chat=${TG_CHAT_ID:0:6}*** req=${REQ_ID:-none} media=${MEDIA_URL:+set} probe=${PROBE} max_mb=${TARGET_MB}"
+          echo "server file: $(grep -m1 SERVER_VER server/publish.py || echo 'من غير SERVER_VER')"
           if [ "${PROBE}" = "1" ]; then
             python3 server/publish.py --probe
-            exit $?
+            rc=$?
+            echo "probe exit=$rc"
+            exit $rc
           fi
           if [ -z "${PUB_URL:-}" ]; then
             echo "مفيش رابط في الطلب"
             exit 2
           fi
           python3 server/publish.py "${PUB_URL}" "${PUB_CAPTION:-}"
+          rc=$?
+          echo "publish.py exit=$rc"
+          exit $rc
 
       # لو أي خطوة فوق فشلت أو اتقتلت، لازم المستخدم يسمع حاجة.
       # من غير الخطوة دي: فشل "تسطيب الأدوات" أو مهلة الـjob بيخلّي الشات ساكت تمامًا.
