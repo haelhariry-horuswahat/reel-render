@@ -54,13 +54,32 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: أدوات
+        # v9.8.52: استخدم أدوات الصورة الأول. لو ffmpeg ناقص، apt يستنى القفل بمهلة.
+        timeout-minutes: 2
         run: |
-          set -euo pipefail
-          sudo apt-get update -qq || { sleep 10; sudo apt-get update -qq; }
-          sudo apt-get install -y -qq ffmpeg
-          python3 -m pip install -q -U yt-dlp
-          echo "ffmpeg: $(ffmpeg -version | head -1)"
-          echo "yt-dlp: $(yt-dlp --version)"
+          set -uo pipefail
+          echo "tools-step: v9.8.52"
+          echo "قبل: ffmpeg=$(command -v ffmpeg || echo لا) · ffprobe=$(command -v ffprobe || echo لا) · yt-dlp=$(command -v yt-dlp || echo لا)"
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            echo "ffmpeg مش موجود في الصورة، هحاول أثبّته"
+            if ! sudo timeout --kill-after=5s 45s apt-get -o DPkg::Lock::Timeout=15 install -y -qq --no-install-recommends ffmpeg; then
+              echo "محاولة تثبيت ffmpeg فشلت أو خلصت مهلتها"
+            fi
+          fi
+          if ! timeout --kill-after=3s 15s python3 -m pip install -q --disable-pip-version-check --retries 0 -U yt-dlp; then
+            echo "تحديث yt-dlp فشل أو خلصت مهلته، هتحقق من النسخة الموجودة"
+          fi
+          echo "بعد: ffmpeg=$(command -v ffmpeg || echo لا) · ffprobe=$(command -v ffprobe || echo لا) · yt-dlp=$(command -v yt-dlp || echo لا)"
+          for tool in ffmpeg ffprobe yt-dlp; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "::error::الأداة المطلوبة مش موجودة: $tool"
+              exit 1
+            fi
+          done
+          if ! timeout --kill-after=2s 5s yt-dlp --version; then
+            echo "::error::yt-dlp موجود بس مش قادر يشتغل"
+            exit 1
+          fi
 
       - name: نشر على تليجرام
         env:
