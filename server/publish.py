@@ -14,11 +14,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-SERVER_VER = "s9.8.41-2026-12-22"
+SERVER_VER = "s9.8.43-2026-12-22"
 
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "480"))
 # تليجرام بيسمح للبوت بـ50MB بس في الرفع (البوت API العام، مش السيرفر المحلي).
@@ -95,10 +96,33 @@ def x_status_id(url):
     return m.group(1) if m else None
 
 
-def _get_json(url, timeout=20):
+# v9.8.42: تشخيص إلزامي — كل مسار بنحاوله بيتسجل بحالته، واللوج بيطبعها كلها.
+# من غير ده أي فشل بيبقى تخمين (وده اللي حصل مع تغريدة X).
+ROUTES = []
+
+
+def _note(route, status, detail=""):
+    ROUTES.append({"route": str(route)[:40], "status": status, "detail": str(detail)[:160]})
+
+
+def _get_json(url, timeout=20, route=""):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8", "replace"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            _note(route or url, getattr(r, "status", 200), f"{len(raw)}B")
+            return json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read()[:120].decode("utf-8", "replace").replace("\n", " ")
+        except Exception:
+            pass
+        _note(route or url, e.code, body)
+        raise
+    except Exception as e:
+        _note(route or url, 0, type(e).__name__ + ": " + str(e)[:100])
+        raise
 
 
 def _fetch(url, dest, timeout=180):
@@ -258,6 +282,8 @@ def download_youtube(vid, folder, max_height=MAX_HEIGHT):
         cmd.append(f"https://www.youtube.com/watch?v={vid}")
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=max(90, min(600, budget_left() - 30)))
+        _note("yt-dlp:" + client, r.returncode,
+              ((r.stderr or "").strip().splitlines() or [""])[-1][:150])
         if r.returncode == 0:
             files = sorted(Path(folder).glob("video.*"), key=lambda p: p.stat().st_size, reverse=True)
             files = [f for f in files if is_video(f)]
@@ -279,15 +305,18 @@ def x_media_url(url, timeout=15):
     if not tid:
         return None
     for tpl in X_API:
+        _name = "vxtwitter" if "vxtwitter" in tpl else ("fxtwitter" if "fxtwitter" in tpl else "x-api")
         try:
-            d = _get_json(tpl.format(tid), timeout=timeout)
+            d = _get_json(tpl.format(tid), timeout=timeout, route=_name)
         except Exception:
             continue
         if not isinstance(d, dict):
+            _note(_name, "bad-json", type(d).__name__)
             continue
         for u in (d.get("mediaURLs") or []):
             if isinstance(u, str) and (".mp4" in u or "video.twimg.com" in u):
                 return u
+        _note(_name, "no-mp4", f"hasMedia={d.get('hasMedia')} mediaURLs={len(d.get('mediaURLs') or [])}")
         for m in (d.get("media_extended") or []):
             if isinstance(m, dict) and m.get("type") in ("video", "gif") and m.get("url"):
                 return m["url"]
@@ -336,8 +365,19 @@ def explain_error(text, platform=""):
 
 
 # ---------------------------------------------------------------- download
-def download(url, folder, max_height=MAX_HEIGHT):
-    """ينزّل الفيديو بأعلى جودة ≤ max_height (وإلا أفضل متاح)."""
+def download(url, folder, max_height=MAX_HEIGHT, media_url=""):
+    """ينزّل الفيديو بأعلى جودة ≤ max_height (وإلا أفضل متاح).
+    media_url: رابط mp4 مباشر حلّله الموبايل (twimg) — بننزّل منه على طول."""
+    if media_url:
+        try:
+            out = _fetch(media_url, Path(folder) / "video.mp4",
+                         timeout=max(60, min(300, budget_left() - 20)))
+            if is_video(out):
+                _note("twimg-direct", 200, f"{out.stat().st_size}B")
+                return out
+            _note("twimg-direct", "not-video", f"{out.stat().st_size}B")
+        except Exception as e:
+            _note("twimg-direct", 0, type(e).__name__ + ": " + str(e)[:100])
     _x = download_x(url, folder)
     if _x:
         return _x
@@ -355,6 +395,8 @@ def download(url, folder, max_height=MAX_HEIGHT):
                             "-o", str(out), url],
                            capture_output=True, text=True,
                            timeout=max(90, min(1800, budget_left())))
+        _note("yt-dlp:generic", r.returncode,
+              ((r.stderr or "").strip().splitlines() or [""])[-1][:150])
         if r.returncode == 0:
             files = sorted(Path(folder).glob("video.*"), key=lambda p: p.stat().st_size, reverse=True)
             files = [f for f in files if is_video(f)]
@@ -400,7 +442,7 @@ def compress(src, folder, limit_mb=None, height=None):
 def prepare(url, folder):
     """ينزّل ويضغط لو لازم. بيرجّع (المسار، الحجم، عمل إيه)."""
     check_budget("البداية")
-    path = download(url, folder)
+    path = download(url, folder, media_url=os.environ.get("MEDIA_URL", ""))
     size = path.stat().st_size
     if size <= TARGET_MB * 1024 * 1024 and size <= UPLOAD_LIMIT:
         return path, size, "من غير ضغط"
@@ -521,18 +563,22 @@ def main():
         return 2
     url = sys.argv[1]
     caption = sys.argv[2] if len(sys.argv) > 2 else ""
+    print(json.dumps({"ver": SERVER_VER, "url": url, "x_id": x_status_id(url),
+                      "yt_id": yt_id(url)}, ensure_ascii=False))
 
     try:
         res = publish(url, caption)
     except Exception as e:
         reason = str(e)[:300]
-        print(json.dumps({"ok": False, "error": reason, "ver": SERVER_VER}, ensure_ascii=False))
+        print(json.dumps({"ok": False, "error": reason, "ver": SERVER_VER,
+                          "routes": ROUTES[-12:]}, ensure_ascii=False))
         _notify_safe(token, chat_id, f"❌ السيرفر مقدرش ينشر{rid_txt}: {reason}", thread_id)
         return 1
 
     # النجاح هنا خلاص اتحقق: الفيديو وصل. الإبلاغ بعده لوحده —
     # عشان فشل رسالة الإبلاغ ما يتحولش لـ"فشل" كدّاب على شغل نجح.
     res["req_id"] = rid
+    res["routes"] = ROUTES[-12:]
     print(json.dumps(res, ensure_ascii=False))
     extra = "" if res.get("audio", True) else "\n⚠️ الفيديو من غير صوت (الدمج فشل)."
     _notify_safe(token, chat_id,
