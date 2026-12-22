@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-SERVER_VER = "s9.8.43-2026-12-22"
+SERVER_VER = "s9.8.44-2026-12-22"
 
 MAX_HEIGHT = int(os.environ.get("MAX_HEIGHT", "480"))
 # تليجرام بيسمح للبوت بـ50MB بس في الرفع (البوت API العام، مش السيرفر المحلي).
@@ -101,6 +101,40 @@ def x_status_id(url):
 ROUTES = []
 
 
+def _short_status(r):
+    """حالة المسار بكلمة واحدة مفهومة في الشات."""
+    st = r.get("status")
+    det = str(r.get("detail") or "").lower()
+    if st == 200:
+        return "✓"
+    if st == "rejected":
+        return "✗ مضيف مرفوض"
+    if st == "no-mp4":
+        return "✗ مفيش mp4"
+    if st == "not-video":
+        return "✗ مش فيديو"
+    if st == "bad-json":
+        return "✗ رد مش JSON"
+    if st == 0:
+        if "timed out" in det or "timeout" in det:
+            return "✗ timeout"
+        if "urlerror" in det or "connection" in det or "unreachable" in det:
+            return "✗ شبكة"
+        if "ssl" in det:
+            return "✗ SSL"
+        return "✗ خطأ"
+    if isinstance(st, int) and st >= 400:
+        return f"✗ {st}"
+    return f"✗ {st}"
+
+
+def routes_line(max_items=5, width=240):
+    """v9.8.46: سطر واحد يتحط في رسالة تليجرام — أي مسار وحالته، من غير ما يفتح اللوج."""
+    parts = [f"{r.get('route')} {_short_status(r)}" for r in ROUTES[-max_items:]]
+    line = " / ".join(parts)
+    return line[:width]
+
+
 def _note(route, status, detail=""):
     ROUTES.append({"route": str(route)[:40], "status": status, "detail": str(detail)[:160]})
 
@@ -123,6 +157,26 @@ def _get_json(url, timeout=20, route=""):
     except Exception as e:
         _note(route or url, 0, type(e).__name__ + ": " + str(e)[:100])
         raise
+
+
+def _fetch_exact(url, dest, timeout=180):
+    """v9.8.44: نفس _fetch بس بيتأكد إن اللي وصل = Content-Length.
+    تنزيل مقطوع كان بيعدّي من is_video وبيتنشر فيديو ناقص."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(dest, "wb") as f:
+        want = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        while True:
+            chunk = r.read(1 << 16)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+    if want and got < want:
+        raise RuntimeError(f"تنزيل مقطوع ({got} من {want} بايت)")
+    if got < 20_000:
+        raise RuntimeError(f"الملف صغير ({got} بايت)")
+    return Path(dest)
 
 
 def _fetch(url, dest, timeout=180):
@@ -368,16 +422,27 @@ def explain_error(text, platform=""):
 def download(url, folder, max_height=MAX_HEIGHT, media_url=""):
     """ينزّل الفيديو بأعلى جودة ≤ max_height (وإلا أفضل متاح).
     media_url: رابط mp4 مباشر حلّله الموبايل (twimg) — بننزّل منه على طول."""
+    _part = Path(folder) / "video.mp4"
     if media_url:
-        try:
-            out = _fetch(media_url, Path(folder) / "video.mp4",
-                         timeout=max(60, min(300, budget_left() - 20)))
-            if is_video(out):
-                _note("twimg-direct", 200, f"{out.stat().st_size}B")
-                return out
-            _note("twimg-direct", "not-video", f"{out.stat().st_size}B")
-        except Exception as e:
-            _note("twimg-direct", 0, type(e).__name__ + ": " + str(e)[:100])
+        # v9.8.44: مضيفين محددين بس — وإلا أي URL (حتى file://) يتقري من الـrunner
+        if not str(media_url).startswith("https://video.twimg.com/"):
+            _note("twimg-direct", "rejected", "مضيف مش مسموح: " + str(media_url)[:60])
+        else:
+            try:
+                out = _fetch_exact(media_url, _part,
+                                   timeout=max(60, min(300, budget_left() - 20)))
+                if is_video(out):
+                    _note("twimg-direct", 200, f"{out.stat().st_size}B")
+                    return out
+                _note("twimg-direct", "not-video", f"{out.stat().st_size}B")
+            except Exception as e:
+                _note("twimg-direct", 0, type(e).__name__ + ": " + str(e)[:100])
+            # v9.8.44: ممنوع نسيب ملف ناقص — yt-dlp بيعتبره متنزّل خلاص ويرجّع نجاح
+            try:
+                if _part.exists():
+                    _part.unlink()
+            except OSError:
+                pass
     _x = download_x(url, folder)
     if _x:
         return _x
@@ -572,7 +637,10 @@ def main():
         reason = str(e)[:300]
         print(json.dumps({"ok": False, "error": reason, "ver": SERVER_VER,
                           "routes": ROUTES[-12:]}, ensure_ascii=False))
-        _notify_safe(token, chat_id, f"❌ السيرفر مقدرش ينشر{rid_txt}: {reason}", thread_id)
+        _line = routes_line()
+        _notify_safe(token, chat_id,
+                     f"❌ السيرفر مقدرش ينشر{rid_txt}: {reason}"
+                     + (f"\n🔎 {_line}" if _line else ""), thread_id)
         return 1
 
     # النجاح هنا خلاص اتحقق: الفيديو وصل. الإبلاغ بعده لوحده —
