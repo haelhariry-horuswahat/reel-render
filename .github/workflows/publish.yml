@@ -1,0 +1,46 @@
+name: publish
+run-name: pub ${{ github.event.client_payload.req_id || github.event.inputs.req_id || 'manual' }}
+on:
+  repository_dispatch:
+    types: [publish]
+  workflow_dispatch:
+    inputs:
+      url:
+        required: true
+      chat_id:
+        required: false
+      caption:
+        required: false
+      max_mb:
+        required: false
+        default: '10'
+      req_id:
+        required: false
+concurrency: publish-${{ github.event.client_payload.req_id || github.event.inputs.req_id || 'manual' }}
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: أدوات
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -U yt-dlp
+      - name: نشر على تليجرام
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ github.event.client_payload.chat_id || secrets.TG_CHAT_ID }}
+          TG_THREAD_ID: ${{ secrets.TG_THREAD_ID }}
+          MAX_HEIGHT: '480'
+          TARGET_MB: ${{ github.event.client_payload.max_mb || github.event.inputs.max_mb || '10' }}
+          REQ_ID: ${{ github.event.client_payload.req_id || github.event.inputs.req_id }}
+        run: |
+          URL="${{ github.event.client_payload.url || github.event.inputs.url }}"
+          CAP="${{ github.event.client_payload.caption || github.event.inputs.caption }}"
+          if [ -z "$URL" ]; then echo "مفيش رابط"; exit 2; fi
+          python3 server/publish.py "$URL" "$CAP"
